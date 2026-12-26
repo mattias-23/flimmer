@@ -1,0 +1,7 @@
+node_modules
+data
+.env
+*.zip
+public/face-api.js
+public/faces.js
+public/qrcode.js

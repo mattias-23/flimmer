@@ -1,0 +1,21 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      ORIGIN: https://${DOMAIN}
+      CONTACT_EMAIL: ${CONTACT_EMAIL}
+      MIN_AGE: ${MIN_AGE:-16}
+      INVITE_CODE: ${INVITE_CODE:-}
+      TRUST_PROXY: "1"
+    volumes: ["data:/data"]
+  web:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443", "443:443/udp"]
+    command: caddy reverse-proxy --from ${DOMAIN} --to app:8080
+    volumes: ["caddy:/data"]
+    depends_on: [app]
+volumes:
+  data:
+  caddy:

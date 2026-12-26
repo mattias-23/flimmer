@@ -1,0 +1,21 @@
+{
+  "name": "flimmer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "test": "node --test",
+    "admin": "node --disable-warning=ExperimentalWarning admin.js",
+    "postinstall": "node vendor.js"
+  },
+  "dependencies": {
+    "@vladmandic/face-api": "1.7.15",
+    "qrcode-generator": "1.4.4",
+    "web-push": "^4.0.0",
+    "ws": "^8.23.4"
+  }
+}
