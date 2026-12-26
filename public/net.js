@@ -4,7 +4,7 @@ const Net=(()=>{
 const b64=u=>{let s='';for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode(...u.subarray(i,i+32768));return btoa(s)};
 const un64=s=>Uint8Array.from(atob(String(s)),c=>c.charCodeAt(0)),te=new TextEncoder(),sub=crypto.subtle,rand=n=>crypto.getRandomValues(new Uint8Array(n));
 const enc=o=>te.encode(JSON.stringify(o)),dec=u=>JSON.parse(new TextDecoder().decode(u));
-const N={server:true,state:'wait',cfg:{},me:null,people:new Map,pairs:new Map,msgs:new Map,stories:new Map,views:[],mem:[],blocked:[],here:new Map,text:new Map,prefs:{},used:0,lang:'en',b64,un64,change(){},notify(){}};
+const N={server:true,state:'wait',cfg:{},me:null,people:new Map,pairs:new Map,msgs:new Map,stories:new Map,views:[],mem:[],blocked:[],here:new Map,text:new Map,prefs:{},used:0,passkeys:[],lang:'en',b64,un64,change(){},notify(){}};
 let priv,keys=new Map,seenS=new Set,ws,queued=false,retry=1000,pulling=null,again=false,prefSrc='';
 const ping=()=>{if(queued)return;queued=true;setTimeout(()=>{queued=false;N.change()},30)};
 const api=N.api=async(m,p,d,raw)=>{let r;try{r=await fetch('/api/'+p,{method:m,headers:raw?{'Content-Type':'application/octet-stream'}:d?{'Content-Type':'application/json'}:{},body:raw||(d?JSON.stringify(d):undefined)})}catch(e){throw{code:'offline'}}const j=await r.json().catch(()=>({}));if(!r.ok){if(j.error==='signed_out'&&N.state==='live')await signedOut();throw{code:j.error||'server'}}return j};
@@ -28,6 +28,17 @@ N.reset=u=>api('POST','reset',{username:u});N.resetFinish=async(u,mail,pw)=>{con
 N.setEmail=async(email,pw)=>{const u=N.people.get(N.me)?.username||N.joined,p=await derive(pw,(await api('POST','pre',{username:u})).salt);await api('POST','email',{email,auth:p.auth})};N.confirmEmail=async c=>{await api('POST','email/confirm',{code:c});if(N.state==='live')await pull()};N.email=()=>String(N.people.get(N.me)?.email||'');N.keyed=u=>+N.people.get(u)?.keyed||0;
 N.login=async(u,pw)=>{const p=await derive(pw,(await api('POST','pre',{username:u})).salt),r=await api('POST','login',{username:u,auth:p.auth});await adopt(dec(await open(p.wrap,r.wrapped)));await N.start()};
 N.recover=async(u,code,pw)=>{const c=await fromCode(code),r=await api('POST','recover',{username:u,rauth:c.auth}),pj=dec(await open(c.wrap,r.rwrapped)),salt=b64(rand(16)),p=await derive(pw,salt);await api('POST','recover',{username:u,rauth:c.auth,salt,auth:p.auth,wrapped:await seal(p.wrap,enc(pj))});await adopt(pj);await N.start()};
+const k8=s=>un64(s.replace(/-/g,'+').replace(/_/g,'/')+'==='.slice((s.length+3)%4));
+/* passkeys: PRF gives a secret that only this passkey can produce; it wraps the private key */
+const u64=u=>b64(new Uint8Array(u)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''),PRF=async()=>({prf:{eval:{first:new Uint8Array(await sub.digest('SHA-256',te.encode('flimmer-wrap-v1')))}}});
+const prfOf=c=>{const f=c.getClientExtensionResults().prf?.results?.first;return f?aes(new Uint8Array(f)):null},asJson=(c,r)=>({id:c.id,rawId:u64(c.rawId),type:c.type,authenticatorAttachment:c.authenticatorAttachment||undefined,clientExtensionResults:{},response:r});
+const askKey=async(o,ids)=>navigator.credentials.get({publicKey:{challenge:k8(o.challenge),rpId:o.rpId,userVerification:'required',timeout:120000,allowCredentials:(ids||[]).map(i=>({type:'public-key',id:k8(i)})),extensions:await PRF()}});
+N.addPasskey=async pw=>{const u=N.people.get(N.me)?.username||N.joined,o=await derive(pw,(await api('POST','pre',{username:u})).salt),r=await api('POST','login',{username:u,auth:o.auth}),pj=await open(o.wrap,r.wrapped),{options:p}=await api('POST','passkey/new',{auth:o.auth});
+ const c=await navigator.credentials.create({publicKey:{challenge:k8(p.challenge),rp:p.rp,user:{id:k8(p.user.id),name:p.user.name,displayName:p.user.displayName},pubKeyCredParams:p.pubKeyCredParams,timeout:120000,attestation:'none',excludeCredentials:p.excludeCredentials.map(k=>({type:'public-key',id:k8(k.id)})),authenticatorSelection:p.authenticatorSelection,extensions:await PRF()}});
+ let k=await prfOf(c);if(!k){if(!c.getClientExtensionResults().prf?.enabled)throw{code:'no_prf'};k=await prfOf(await askKey({challenge:u64(rand(32)),rpId:p.rp.id},[c.id]))}if(!k)throw{code:'no_prf'};
+ await api('POST','passkey',{wrapped:await seal(k,pj),resp:asJson(c,{clientDataJSON:u64(c.response.clientDataJSON),attestationObject:u64(c.response.attestationObject),transports:c.response.getTransports?.()||[]})});if(N.state==='live')await pull()};
+N.passkeyLogin=async()=>{const{key,options:o}=await api('POST','passkey/start',{}),c=await askKey(o),k=await prfOf(c);if(!k)throw{code:'no_prf'};const s=c.response,r=await api('POST','passkey/login',{key,resp:asJson(c,{clientDataJSON:u64(s.clientDataJSON),authenticatorData:u64(s.authenticatorData),signature:u64(s.signature),userHandle:s.userHandle?u64(s.userHandle):undefined})});await adopt(dec(await open(k,r.wrapped)));await N.start()};
+N.dropPasskey=async i=>{await api('DELETE','passkey',{id:i});await pull()};
 N.password=async(old,pw)=>{const u=N.people.get(N.me).username,o=await derive(old,(await api('POST','pre',{username:u})).salt),r=await api('POST','login',{username:u,auth:o.auth}),pj=await open(o.wrap,r.wrapped),salt=b64(rand(16)),p=await derive(pw,salt);await api('POST','password',{old:o.auth,salt,auth:p.auth,wrapped:await seal(p.wrap,pj)})};
 const signedOut=async()=>{N.state='new';ws?.close();ws=null;priv=null;N.me=null;for(const k of['people','pairs','msgs','stories','here','text'])N[k].clear();N.mem=[];N.prefs={};prefSrc='';keys.clear();await idb(s=>s.clear(),'readwrite').catch(()=>{});ping()};
 N.logout=async()=>{await pushOff();await api('POST','logout',{}).catch(()=>{});await signedOut()};
@@ -35,7 +46,7 @@ N.destroy=async pw=>{const p=await derive(pw,(await api('POST','pre',{username:N
 
 /* ---- sync ---- */
 N.start=async()=>{try{N.cfg=await api('GET','config');priv||=await idb(s=>s.get('priv')).catch(()=>null);if(!priv){N.state='new';ping();return}await pull();N.state='live';ping();connect()}catch(e){if(e.code==='signed_out')await signedOut();else{N.state='err';ping();setTimeout(()=>N.state==='err'&&N.start(),4000)}}};
-const pull=()=>{if(pulling){again=true;return pulling}return pulling=(async()=>{do{again=false;const s=await api('GET','sync');N.me=s.me.id;N.lang=s.me.lang;N.used=s.used;N.people=new Map([[N.me,s.me],...s.people.map(p=>[p.id,p])]);N.pairs=new Map(s.pairs.map(p=>[[...p.m].sort().join('~'),p]));N.msgs=new Map(s.messages.map(m=>[m.id,m]));N.stories=new Map(s.stories.map(x=>[x.id,x]));seenS=new Set(s.seen);N.views=s.views;N.blocked=s.blocked;const old=new Map(N.mem.map(m=>[m.id,m]));N.mem=s.memories.map(m=>old.get(m.id)||m);
+const pull=()=>{if(pulling){again=true;return pulling}return pulling=(async()=>{do{again=false;const s=await api('GET','sync');N.me=s.me.id;N.lang=s.me.lang;N.used=s.used;N.passkeys=s.me.passkeys||[];N.people=new Map([[N.me,s.me],...s.people.map(p=>[p.id,p])]);N.pairs=new Map(s.pairs.map(p=>[[...p.m].sort().join('~'),p]));N.msgs=new Map(s.messages.map(m=>[m.id,m]));N.stories=new Map(s.stories.map(x=>[x.id,x]));seenS=new Set(s.seen);N.views=s.views;N.blocked=s.blocked;const old=new Map(N.mem.map(m=>[m.id,m]));N.mem=s.memories.map(m=>old.get(m.id)||m);
  if(s.me.prefs&&s.me.prefs.ct!==prefSrc){prefSrc=s.me.prefs.ct;try{N.prefs=dec(await open(await keyFor(N.me),s.me.prefs))}catch(e){}}
  for(const m of N.msgs.values())if(!N.text.has(m.id)){N.text.set(m.id,null);keyFor(other(m)).then(k=>open(k,m)).then(u=>{N.text.set(m.id,dec(u));ping()}).catch(()=>N.text.delete(m.id))}
  for(const i of N.text.keys())if(!N.msgs.has(i))N.text.delete(i);ping()}while(again)})().finally(()=>pulling=null)};
@@ -69,7 +80,6 @@ N.memBody=async m=>{m.x||=dec(await open(await keyFor(N.me),m));return{k:m.x.k,b
 N.report=(u,reason,note,evidence)=>api('POST','report',{id:u,reason,note,evidence});N.reports=async()=>(await api('GET','reports')).reports;
 
 /* ---- push ---- */
-const k8=s=>un64(s.replace(/-/g,'+').replace(/_/g,'/')+'==='.slice((s.length+3)%4));
 N.pushState=async()=>!N.cfg.push||!('PushManager'in window)?'no':Notification.permission==='denied'?'denied':(await(await navigator.serviceWorker.ready).pushManager.getSubscription())?'on':'off';
 N.pushOn=async()=>{if(await Notification.requestPermission()!=='granted')return false;const s=await(await navigator.serviceWorker.ready).pushManager.subscribe({userVisibleOnly:true,applicationServerKey:k8(N.cfg.push)});await api('POST','push',{sub:s.toJSON()});return true};
 const pushOff=N.pushOff=async()=>{try{const s=await(await navigator.serviceWorker?.getRegistration())?.pushManager?.getSubscription();if(s){await api('POST','push',{sub:s.toJSON(),off:true});await s.unsubscribe()}}catch(e){}};

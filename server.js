@@ -8,6 +8,7 @@ import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import { WebSocketServer } from 'ws';
 import * as webpush from 'web-push';
+import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server';
 import { all, BLOBS, get, run, tx } from './db.js';
 import { mailOn, sendMail } from './mail.js';
 
@@ -47,7 +48,6 @@ const pair = (x, y) => get('SELECT * FROM pairs WHERE a=? AND b=?', ...ord(x, y)
 const mkPair = (x, y) => { run('INSERT OR IGNORE INTO pairs(a,b) VALUES(?,?)', ...ord(x, y)); return pair(x, y); };
 const friends = (x, y) => { if (x === y) return true; const p = pair(x, y); return !!(p && p.fa && p.fb && !p.ba && !p.bb); };
 const friendIds = u => all('SELECT a,b FROM pairs WHERE (a=? OR b=?) AND fa=1 AND fb=1 AND ba=0 AND bb=0', u, u).map(p => p.a === u ? p.b : p.a);
-const day = o => new Date(now() - o * DAY).toISOString().slice(0, 10);
 
 /* blobs: encrypted files on disk, removed when nothing refers to them */
 const file = b => join(BLOBS, b);
@@ -72,6 +72,12 @@ const pubOk = p => { need(p?.kty === 'EC' && p.crv === 'P-256' && /^[\w-]{43}$/.
 const age = d => { need(/^\d{4}-\d\d-\d\d$/.test(d) && !isNaN(new Date(d)), 'bad_birthday'); const [y, m, dd] = d.split('-').map(Number), t = new Date(); let a = t.getUTCFullYear() - y; if (t.getUTCMonth() + 1 < m || (t.getUTCMonth() + 1 === m && t.getUTCDate() < dd)) a--; return a; };
 const person = u => ({ id: u.id, username: u.username, nick: u.nick, pic: u.pic, mood: u.mood, pub: JSON.parse(u.pub), keyed: u.keyed || 0 });
 
+/* passkeys: the phone proves who it is, and its PRF secret (never sent here) unlocks the private key */
+const RP = q => { const o = ORIGIN || q.headers.origin; return { origin: o, id: new URL(o).hostname }; };
+const chal = new Map(), putChal = (k, v) => { if (chal.size > 20000) chal.clear(); chal.set(k, { v, exp: now() + 3e5 }); }, takeChal = k => { const c = chal.get(k); chal.delete(k); return c && c.exp > now() ? c.v : null; };
+setInterval(() => { const t = now(); for (const [k, c] of chal) if (c.exp < t) chal.delete(k); }, 6e4).unref();
+const device = q => { const u = String(q.headers['user-agent'] || ''); return /iPhone/.test(u) ? 'iPhone' : /iPad/.test(u) ? 'iPad' : /Android/.test(u) ? 'Android' : /Mac/.test(u) ? 'Mac' : /Windows/.test(u) ? 'Windows' : 'Passkey'; };
+
 /* one-time email codes: 8 digits, 15 minutes, 5 tries */
 const newCode = (uid, kind, email) => { const c = String(randomInt(1e8)).padStart(8, '0'); run('INSERT OR REPLACE INTO codes VALUES(?,?,?,?,?,0)', uid, kind, hash(c), email, now() + 9e5); return c; };
 const useCode = (uid, kind, code) => { const c = get('SELECT * FROM codes WHERE uid=? AND kind=?', uid, kind), v = String(code || '').replace(/\D/g, '').slice(0, 8); if (!c || c.exp < now() || c.tries >= 5) { same(v, NOHASH); return null; } run('UPDATE codes SET tries=tries+1 WHERE uid=? AND kind=?', uid, kind); if (!same(v, c.hash)) return null; run('DELETE FROM codes WHERE uid=? AND kind=?', uid, kind); return c.email; };
@@ -91,8 +97,13 @@ const open = {
   'POST /api/reset/finish': (d, q, r) => { // new keys: whatever was encrypted with the old ones cannot be opened again, so it is deleted
     need(mailOn, 'not_found', 404); const n = uname(d.username); limit('rf' + ipOf(q), 20, HOUR); const pub = pubOk(d.pub), salt = b64(d.salt, 24, 24), auth = b64(d.auth, 44, 44), w = wrapOk(d.wrapped), ra = b64(d.rauth, 44, 44), rw = wrapOk(d.rwrapped), u = get('SELECT * FROM users WHERE username=?', n), to = u && !u.suspended && useCode(u.id, 'reset', d.code); need(to, 'wrong_mail_code', 401);
     const old = new Set([...all('SELECT id FROM blobs WHERE a=?', u.id).map(x => x.id), ...all('SELECT blob FROM messages WHERE b=? AND blob IS NOT NULL', u.id).map(x => x.blob)]);
-    tx(() => { run('UPDATE users SET salt=?,auth=?,wrapped=?,rauth=?,rwrapped=?,pub=?,prefs=NULL,keyed=? WHERE id=?', salt, hash(auth), w, hash(ra), rw, pub, now(), u.id); run('DELETE FROM sessions WHERE uid=?', u.id); run('DELETE FROM push WHERE uid=?', u.id); run('DELETE FROM messages WHERE a=? OR b=?', u.id, u.id); run('UPDATE pairs SET eby=NULL WHERE a=? OR b=?', u.id, u.id); run('DELETE FROM stories WHERE a=?', u.id); run('DELETE FROM story_keys WHERE uid=?', u.id); run('DELETE FROM memories WHERE a=?', u.id); });
+    tx(() => { run('UPDATE users SET salt=?,auth=?,wrapped=?,rauth=?,rwrapped=?,pub=?,prefs=NULL,keyed=? WHERE id=?', salt, hash(auth), w, hash(ra), rw, pub, now(), u.id); run('DELETE FROM sessions WHERE uid=?', u.id); run('DELETE FROM push WHERE uid=?', u.id); run('DELETE FROM passkeys WHERE uid=?', u.id); run('DELETE FROM messages WHERE a=? OR b=?', u.id, u.id); run('UPDATE pairs SET eby=NULL WHERE a=? OR b=?', u.id, u.id); run('DELETE FROM stories WHERE a=?', u.id); run('DELETE FROM story_keys WHERE uid=?', u.id); run('DELETE FROM memories WHERE a=?', u.id); });
     for (const b of old) drop(b); for (const s of socks.get(u.id) || []) s.close(); login(q, r, u.id); nudge(...friendIds(u.id)); mail(to, 'done', u.lang, u.username); return { ok: 1 }; },
+  'POST /api/passkey/start': async (d, q) => { limit('ps' + ipOf(q), 60, 6e5); const o = await generateAuthenticationOptions({ rpID: RP(q).id, userVerification: 'required' }), key = id(); putChal('l' + key, o.challenge); return { key, options: o }; },
+  'POST /api/passkey/login': async (d, q, r) => {
+    limit('pl' + ipOf(q), 30, 6e5); const c = takeChal('l' + str(d.key, 24, 24)), p = get('SELECT * FROM passkeys WHERE id=?', str(d.resp?.id, 1400)); need(c && p, 'wrong_passkey', 401); const rp = RP(q); let v;
+    try { v = await verifyAuthenticationResponse({ response: d.resp, expectedChallenge: c, expectedOrigin: rp.origin, expectedRPID: rp.id, requireUserVerification: true, credential: { id: p.id, publicKey: new Uint8Array(Buffer.from(p.pub, 'base64')), counter: p.counter } }); } catch { } need(v?.verified, 'wrong_passkey', 401);
+    if (get('SELECT suspended FROM users WHERE id=?', p.uid).suspended) throw new Err('suspended', 403); run('UPDATE passkeys SET counter=? WHERE id=?', v.authenticationInfo.newCounter, p.id); login(q, r, p.uid); return { wrapped: JSON.parse(p.wrapped) }; },
   'POST /api/recover': (d, q, r) => { const n = uname(d.username); limit('rc' + ipOf(q), 10, HOUR); limit('rn' + n, 10, HOUR); const u = get('SELECT * FROM users WHERE username=?', n), ok = same(b64(d.rauth, 44, 44), u ? u.rauth : NOHASH); need(u && ok, 'wrong_code', 401); if (!d.auth) return { rwrapped: JSON.parse(u.rwrapped) }; if (u.suspended) throw new Err('suspended', 403); run('UPDATE users SET salt=?,auth=?,wrapped=? WHERE id=?', b64(d.salt, 24, 24), hash(b64(d.auth, 44, 44)), wrapOk(d.wrapped), u.id); run('DELETE FROM sessions WHERE uid=?', u.id); for (const w of socks.get(u.id) || []) w.close(); login(q, r, u.id); return { ok: 1 }; },
 };
 
@@ -104,14 +115,17 @@ const routes = {
     const seen = ps.filter(p => { const o = p.a === me ? 'b' : 'a', m = o === 'b' ? 'a' : 'b'; return p.a === p.b || (!p['b' + o] && !p['b' + m] && (p.fa || p.fb)); });
     const people = seen.map(p => p.a === me ? p.b : p.a).filter(x => x !== me).map(x => get('SELECT * FROM users WHERE id=?', x)).map(person);
     const blocked = ps.filter(p => p.a === me ? p.ba : p.bb).map(p => get('SELECT id,username,nick FROM users WHERE id=?', p.a === me ? p.b : p.a));
-    return { me: { ...person(u), lang: u.lang, email: u.email || '', prefs: u.prefs ? JSON.parse(u.prefs) : null }, people, blocked,
-      pairs: seen.map(p => ({ m: p.a === p.b ? [p.a] : [p.a, p.b], f: { [p.a]: !!p.fa, [p.b]: !!p.fb }, e: p.eby ? { by: p.eby, k: p.ek, ts: p.ets, st: p.est } : null, c: p.c, n: p.n })),
+    return { me: { ...person(u), lang: u.lang, email: u.email || '', passkeys: all('SELECT id,name,created FROM passkeys WHERE uid=? ORDER BY created', me), prefs: u.prefs ? JSON.parse(u.prefs) : null }, people, blocked,
+      pairs: seen.map(p => ({ m: p.a === p.b ? [p.a] : [p.a, p.b], f: { [p.a]: !!p.fa, [p.b]: !!p.fb }, e: p.eby ? { by: p.eby, k: p.ek, ts: p.ets, st: p.est } : null })),
       messages: all('SELECT id,a,b,k,ts,st,saved,iv,ct FROM messages WHERE a=? OR b=? ORDER BY ts DESC LIMIT 1500', me, me),
       stories: all('SELECT s.id,s.a,s.ts,s.k,y.iv,y.ct FROM story_keys y JOIN stories s ON s.id=y.story WHERE y.uid=? AND s.ts>?', me, T).filter(s => friends(me, s.a)).map(({ iv, ct, ...s }) => ({ ...s, keys: { [me]: { iv, ct } } })),
       seen: all('SELECT story FROM views WHERE v=?', me).map(v => v.story), views: all('SELECT v.story s,v.v FROM views v JOIN stories s ON s.id=v.story WHERE s.a=?', me),
       memories: all('SELECT id,ts,iv,ct FROM memories WHERE a=? ORDER BY ts DESC LIMIT 1000', me), used: get('SELECT COALESCE(SUM(size),0) n FROM blobs WHERE a=?', me).n };
   },
   'PATCH /api/me': (d, me) => { if ('nick' in d) run('UPDATE users SET nick=? WHERE id=?', nickOf(d.nick), me); if ('pic' in d) { str(d.pic, 60000); need(d.pic === '' || /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(d.pic)); run('UPDATE users SET pic=? WHERE id=?', d.pic, me); } if ('mood' in d) run('UPDATE users SET mood=? WHERE id=?', str(d.mood, 40), me); if ('lang' in d) run('UPDATE users SET lang=? WHERE id=?', lang(d.lang), me); if ('prefs' in d) run('UPDATE users SET prefs=? WHERE id=?', JSON.stringify(box(d.prefs, 100000)), me); if ('nick' in d || 'pic' in d || 'mood' in d) nudge(...friendIds(me)); nudge(me); return { ok: 1 }; },
+  'POST /api/passkey/new': async (d, me, q) => { limit('pn' + me, 20, HOUR); const u = get('SELECT auth,username,nick FROM users WHERE id=?', me); need(same(b64(d.auth, 44, 44), u.auth), 'wrong_login', 403); const ks = all('SELECT id FROM passkeys WHERE uid=?', me); need(ks.length < 10, 'slow_down', 429); const o = await generateRegistrationOptions({ rpName: 'Flimmer', rpID: RP(q).id, userID: new Uint8Array(Buffer.from(me, 'hex')), userName: u.username, userDisplayName: u.nick, attestationType: 'none', excludeCredentials: ks, authenticatorSelection: { residentKey: 'required', userVerification: 'required' } }); putChal('n' + me, o.challenge); return { options: o }; },
+  'POST /api/passkey': async (d, me, q) => { const c = takeChal('n' + me), rp = RP(q), w = wrapOk(d.wrapped); need(c, 'wrong_passkey', 401); let v; try { v = await verifyRegistrationResponse({ response: d.resp, expectedChallenge: c, expectedOrigin: rp.origin, expectedRPID: rp.id, requireUserVerification: true }); } catch { } need(v?.verified, 'wrong_passkey', 401); const k = v.registrationInfo.credential; run('INSERT INTO passkeys VALUES(?,?,?,?,?,?,?)', k.id, me, Buffer.from(k.publicKey).toString('base64'), k.counter, w, device(q), now()); nudge(me); return { ok: 1 }; },
+  'DELETE /api/passkey': (d, me) => { run('DELETE FROM passkeys WHERE id=? AND uid=?', str(d.id, 1400), me); nudge(me); return { ok: 1 }; },
   'POST /api/email': (d, me) => { need(mailOn, 'not_found', 404); limit('em' + me, 6, HOUR); const u = get('SELECT auth,lang FROM users WHERE id=?', me); need(same(b64(d.auth, 44, 44), u.auth), 'wrong_login', 403); if (d.email === '') { run('UPDATE users SET email=NULL WHERE id=?', me); run('DELETE FROM codes WHERE uid=?', me); return { ok: 1 }; } const e = str(d.email, 200).trim(); need(/^[^\s@<>"',;:]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(e), 'bad_email'); mail(e, 'verify', u.lang, newCode(me, 'verify', e)); return { ok: 1 }; },
   'POST /api/email/confirm': (d, me) => { limit('ec' + me, 20, HOUR); const e = useCode(me, 'verify', d.code); need(e, 'wrong_mail_code', 401); run('UPDATE users SET email=? WHERE id=?', e, me); return { ok: 1 }; },
   'POST /api/password': (d, me, q, r, s) => { limit('pw' + me, 10, HOUR); const u = get('SELECT auth FROM users WHERE id=?', me); need(same(b64(d.old, 44, 44), u.auth), 'wrong_login', 403); run('UPDATE users SET salt=?,auth=?,wrapped=? WHERE id=?', b64(d.salt, 24, 24), hash(b64(d.auth, 44, 44)), wrapOk(d.wrapped), me); run('DELETE FROM sessions WHERE uid=? AND hash!=?', me, s.hash); return { ok: 1 }; },
@@ -126,7 +140,7 @@ const routes = {
   'POST /api/messages': (d, me) => {
     limit('ms' + me, 120, 6e4); need(Array.isArray(d.to) && d.to.length > 0 && d.to.length <= 50 && ['glim', 'chat', 'voice', 'video'].includes(d.k)); const blob = d.k === 'chat' ? null : ownBlob(d.blob, me), t = now(), sent = [];
     tx(() => { for (const x of d.to) { const o = str(x.id, 24, 24), c = box(x, 12000); if (!friends(me, o)) continue; run('INSERT INTO messages(id,a,b,k,ts,iv,ct,blob) VALUES(?,?,?,?,?,?,?,?)', id(), me, o, d.k, t, c.iv, c.ct, blob); const p = mkPair(me, o); run('UPDATE pairs SET eby=?,ek=?,ets=?,est=0 WHERE a=? AND b=?', me, d.k, t, p.a, p.b);
-      if (o !== me && (d.k === 'glim' || d.k === 'video')) { const a = p.a === me ? day(0) : p.da, b = p.b === me ? day(0) : p.db; let { c, n } = p; if (a === b && c !== day(0)) { n = c === day(1) ? n + 1 : 1; c = day(0); } run('UPDATE pairs SET da=?,db=?,c=?,n=? WHERE a=? AND b=?', a, b, c, n, p.a, p.b); } sent.push(o); } });
+      sent.push(o); } });
     if (!sent.length) { drop(blob); need(false, 'not_friends', 403); } nudge(me, ...sent); for (const o of sent) if (o !== me) notify(o, me, d.k); return { sent: sent.length };
   },
   'POST /api/message': (d, me) => { const m = get('SELECT * FROM messages WHERE id=? AND (a=? OR b=?)', str(d.id, 24, 24), me, me); if (!m) return { ok: 1 };

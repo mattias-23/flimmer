@@ -13,6 +13,7 @@
     "postinstall": "node vendor.js"
   },
   "dependencies": {
+    "@simplewebauthn/server": "^14.2.1",
     "@vladmandic/face-api": "1.7.15",
     "nodemailer": "^11.4.0",
     "qrcode-generator": "1.4.4",

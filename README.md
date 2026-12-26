@@ -54,6 +54,7 @@ Back up every day, keep copies in the EU and delete old ones, because a backup s
 - Each account has a P-256 key pair. The private key is encrypted with a key made from the password (PBKDF2, 600,000 rounds) and, separately, from the recovery code. The server stores only those encrypted copies.
 - The password never leaves the device. The server gets a separate value derived from it and stores that hashed with scrypt.
 - Each photo, video or voice note has its own AES-256-GCM key, which is encrypted for each recipient (ECDH).
+- A passkey logs people in with their face, fingerprint or phone PIN. Its PRF secret, which stays on the phone, encrypts another copy of the private key.
 - A password reset by email gives the account back with a new key. Messages, stories, memories and settings encrypted with the old key are deleted, because nobody can open them any more. Friends see a notice for seven days.
 - Friends can compare a safety number to check that the server has not swapped a key.
 
@@ -62,7 +63,7 @@ Limits: keys do not change per message, so someone who gets a private key can re
 ## Limits of this version
 
 - One server with SQLite. That suits a launch and early growth. To run several servers, move `db.js` to PostgreSQL, media to EU object storage and live updates to Redis.
-- No group chats, map, calls, or text and stickers on videos.
+- No group chats, map, calls, or text or stickers on videos.
 - Age is self-declared. See `LAUNCH.md`.
 
 Bundled libraries: ws, web-push, qrcode-generator, @vladmandic/face-api (all MIT or MPL-2.0; see their packages).
