@@ -28,8 +28,11 @@ CREATE TABLE IF NOT EXISTS push(endpoint TEXT PRIMARY KEY, uid TEXT NOT NULL REF
 CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, reporter TEXT, about TEXT, reason TEXT NOT NULL, note TEXT NOT NULL, evidence TEXT, ts INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open', decision TEXT, decided INTEGER);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `);
-for (const c of ['email TEXT', 'keyed INTEGER']) try { db.exec('ALTER TABLE users ADD COLUMN ' + c); } catch (e) { if (!/duplicate column/.test(e.message)) throw e; }
+for (const [t, c] of [['users', 'email TEXT'], ['users', 'keyed INTEGER'], ['stories', 'circle TEXT'], ['stories', 'till INTEGER'], ['messages', 'till INTEGER']]) try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${c}`); } catch (e) { if (!/duplicate column/.test(e.message)) throw e; }
 db.exec('CREATE TABLE IF NOT EXISTS codes(uid TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, hash TEXT NOT NULL, email TEXT NOT NULL, exp INTEGER NOT NULL, tries INTEGER DEFAULT 0, PRIMARY KEY(uid,kind))');
+// a circle is 2 to 12 people who share one evening sky; st 0 = invited, 1 = member
+db.exec(`CREATE TABLE IF NOT EXISTS circles(id TEXT PRIMARY KEY, name TEXT NOT NULL, mark TEXT NOT NULL, owner TEXT NOT NULL, tz TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS members(circle TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE, uid TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, st INTEGER NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(circle,uid)); CREATE INDEX IF NOT EXISTS members_u ON members(uid); CREATE INDEX IF NOT EXISTS stories_c ON stories(circle);`);
 db.exec('CREATE TABLE IF NOT EXISTS passkeys(id TEXT PRIMARY KEY, uid TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, pub TEXT NOT NULL, counter INTEGER NOT NULL, wrapped TEXT NOT NULL, name TEXT NOT NULL, created INTEGER NOT NULL)');
 const cache = new Map();
 const st = s => cache.get(s) || (cache.set(s, db.prepare(s)), cache.get(s));
