@@ -43,6 +43,7 @@ Back up every day, keep copies in the EU and delete old ones, because a backup s
 | `ORIGIN` | none | Public address, such as `https://flimmer.example`. Required online |
 | `CONTACT_EMAIL` | none | Shown to suspended users, and required for notifications |
 | `MIN_AGE` | 16 | Lowest age allowed to join |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` | none | Mail account for password reset by email. `MAIL_FROM` changes the sender |
 | `INVITE_CODE` | none | If set, people need this code to join. Share it as `https://your-domain/#invite-CODE` |
 | `MAX_MEDIA_MB` | 25 | Largest photo or video |
 | `USER_QUOTA_MB` | 1000 | Storage per person |
@@ -53,6 +54,7 @@ Back up every day, keep copies in the EU and delete old ones, because a backup s
 - Each account has a P-256 key pair. The private key is encrypted with a key made from the password (PBKDF2, 600,000 rounds) and, separately, from the recovery code. The server stores only those encrypted copies.
 - The password never leaves the device. The server gets a separate value derived from it and stores that hashed with scrypt.
 - Each photo, video or voice note has its own AES-256-GCM key, which is encrypted for each recipient (ECDH).
+- A password reset by email gives the account back with a new key. Messages, stories, memories and settings encrypted with the old key are deleted, because nobody can open them any more. Friends see a notice for seven days.
 - Friends can compare a safety number to check that the server has not swapped a key.
 
 Limits: keys do not change per message, so someone who gets a private key can read any stored messages it opens (no forward secrecy). Because this is a web app, whoever controls the server could ship changed code. Get an independent security review before a public launch.

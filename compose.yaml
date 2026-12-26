@@ -7,6 +7,10 @@ services:
       CONTACT_EMAIL: ${CONTACT_EMAIL}
       MIN_AGE: ${MIN_AGE:-16}
       INVITE_CODE: ${INVITE_CODE:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
       TRUST_PROXY: "1"
     volumes: ["data:/data"]
   web:

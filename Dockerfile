@@ -3,7 +3,7 @@ ENV NODE_ENV=production DATA_DIR=/data
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && mkdir /data && chown node:node /data
-COPY db.js server.js admin.js ./
+COPY db.js mail.js server.js admin.js ./
 COPY public ./public
 COPY vendor.js ./
 RUN node vendor.js

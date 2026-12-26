@@ -1,7 +1,7 @@
 // Flimmer server: accounts, friends, encrypted messages, media, stories, push and live updates.
 // The server never receives a password, a private key or readable content (except what a user attaches to a report).
 import http from 'node:http';
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, scryptSync, timingSafeEqual } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { extname, join, normalize } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -9,6 +9,7 @@ import { Transform } from 'node:stream';
 import { WebSocketServer } from 'ws';
 import * as webpush from 'web-push';
 import { all, BLOBS, get, run, tx } from './db.js';
+import { mailOn, sendMail } from './mail.js';
 
 const PORT = +process.env.PORT || 8080, ORIGIN = process.env.ORIGIN || '', SECURE = ORIGIN.startsWith('https:'), PROXY = process.env.TRUST_PROXY === '1';
 const MIN_AGE = Math.max(13, +process.env.MIN_AGE || 16), MAX_BLOB = (+process.env.MAX_MEDIA_MB || 25) * 1048576, QUOTA = (+process.env.USER_QUOTA_MB || 1000) * 1048576;
@@ -69,11 +70,16 @@ const nickOf = v => { const s = str(v, 40).replace(/[\p{Cc}\p{Cf}]/gu, c => c ==
 const wrapOk = o => JSON.stringify(box(o, 1000));
 const pubOk = p => { need(p?.kty === 'EC' && p.crv === 'P-256' && /^[\w-]{43}$/.test(p.x) && /^[\w-]{43}$/.test(p.y)); return JSON.stringify({ kty: 'EC', crv: 'P-256', x: p.x, y: p.y }); };
 const age = d => { need(/^\d{4}-\d\d-\d\d$/.test(d) && !isNaN(new Date(d)), 'bad_birthday'); const [y, m, dd] = d.split('-').map(Number), t = new Date(); let a = t.getUTCFullYear() - y; if (t.getUTCMonth() + 1 < m || (t.getUTCMonth() + 1 === m && t.getUTCDate() < dd)) a--; return a; };
-const person = u => ({ id: u.id, username: u.username, nick: u.nick, pic: u.pic, mood: u.mood, pub: JSON.parse(u.pub) });
+const person = u => ({ id: u.id, username: u.username, nick: u.nick, pic: u.pic, mood: u.mood, pub: JSON.parse(u.pub), keyed: u.keyed || 0 });
+
+/* one-time email codes: 8 digits, 15 minutes, 5 tries */
+const newCode = (uid, kind, email) => { const c = String(randomInt(1e8)).padStart(8, '0'); run('INSERT OR REPLACE INTO codes VALUES(?,?,?,?,?,0)', uid, kind, hash(c), email, now() + 9e5); return c; };
+const useCode = (uid, kind, code) => { const c = get('SELECT * FROM codes WHERE uid=? AND kind=?', uid, kind), v = String(code || '').replace(/\D/g, '').slice(0, 8); if (!c || c.exp < now() || c.tries >= 5) { same(v, NOHASH); return null; } run('UPDATE codes SET tries=tries+1 WHERE uid=? AND kind=?', uid, kind); if (!same(v, c.hash)) return null; run('DELETE FROM codes WHERE uid=? AND kind=?', uid, kind); return c.email; };
+const mail = (...a) => sendMail(...a).catch(e => console.error(new Date().toISOString(), 'mail failed:', e.code || e.message));
 
 /* ---------- open routes ---------- */
 const open = {
-  'GET /api/config': () => ({ minAge: MIN_AGE, push: CONTACT ? VAPID.publicKey : null, maxMedia: MAX_BLOB, contact: CONTACT, invite: !!INVITE }),
+  'GET /api/config': () => ({ minAge: MIN_AGE, push: CONTACT ? VAPID.publicKey : null, maxMedia: MAX_BLOB, contact: CONTACT, invite: !!INVITE, mail: mailOn }),
   'POST /api/pre': (d, q) => { limit('pre' + ipOf(q), 40, 6e5); const n = uname(d.username), u = get('SELECT salt FROM users WHERE username=?', n); return { salt: u ? u.salt : createHash('sha256').update(PEPPER + n).digest().subarray(0, 16).toString('base64') }; },
   'POST /api/signup': (d, q, r) => {
     limit('su' + ipOf(q), 20, HOUR); if (INVITE) need(typeof d.invite === 'string' && sha(d.invite.trim().toLowerCase()) === sha(INVITE), 'bad_invite', 403); const n = uname(d.username), nick = nickOf(d.nick); need(d.terms === true, 'terms'); need(age(str(d.birthday, 10)) >= MIN_AGE, 'too_young', 403); // the date is checked here and not stored
@@ -81,6 +87,12 @@ const open = {
     run('INSERT INTO users(id,username,nick,lang,pub,salt,auth,wrapped,rauth,rwrapped,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)', u, n, nick, lang(d.lang), pubOk(d.pub), b64(d.salt, 24, 24), hash(b64(d.auth, 44, 44)), wrapOk(d.wrapped), hash(b64(d.rauth, 44, 44)), wrapOk(d.rwrapped), now()); login(q, r, u); return { ok: 1 };
   },
   'POST /api/login': (d, q, r) => { const n = uname(d.username); limit('li' + ipOf(q), 30, 6e5); limit('ln' + n, 10, 6e5); const u = get('SELECT * FROM users WHERE username=?', n), ok = same(b64(d.auth, 44, 44), u ? u.auth : NOHASH); need(u && ok, 'wrong_login', 401); if (u.suspended) throw new Err('suspended', 403); login(q, r, u.id); return { wrapped: JSON.parse(u.wrapped) }; },
+  'POST /api/reset': (d, q) => { need(mailOn, 'not_found', 404); const n = uname(d.username); limit('rs' + ipOf(q), 10, HOUR); const u = get('SELECT id,email,lang,suspended FROM users WHERE username=?', n); let sent = false; try { if (u?.email && !u.suspended) { limit('rm' + u.id, 4, HOUR); sent = true; } } catch { } if (sent) mail(u.email, 'reset', u.lang, newCode(u.id, 'reset', u.email)); else hash('x'); return { ok: 1 }; }, // the same answer whether or not the account or its email exists
+  'POST /api/reset/finish': (d, q, r) => { // new keys: whatever was encrypted with the old ones cannot be opened again, so it is deleted
+    need(mailOn, 'not_found', 404); const n = uname(d.username); limit('rf' + ipOf(q), 20, HOUR); const pub = pubOk(d.pub), salt = b64(d.salt, 24, 24), auth = b64(d.auth, 44, 44), w = wrapOk(d.wrapped), ra = b64(d.rauth, 44, 44), rw = wrapOk(d.rwrapped), u = get('SELECT * FROM users WHERE username=?', n), to = u && !u.suspended && useCode(u.id, 'reset', d.code); need(to, 'wrong_mail_code', 401);
+    const old = new Set([...all('SELECT id FROM blobs WHERE a=?', u.id).map(x => x.id), ...all('SELECT blob FROM messages WHERE b=? AND blob IS NOT NULL', u.id).map(x => x.blob)]);
+    tx(() => { run('UPDATE users SET salt=?,auth=?,wrapped=?,rauth=?,rwrapped=?,pub=?,prefs=NULL,keyed=? WHERE id=?', salt, hash(auth), w, hash(ra), rw, pub, now(), u.id); run('DELETE FROM sessions WHERE uid=?', u.id); run('DELETE FROM push WHERE uid=?', u.id); run('DELETE FROM messages WHERE a=? OR b=?', u.id, u.id); run('UPDATE pairs SET eby=NULL WHERE a=? OR b=?', u.id, u.id); run('DELETE FROM stories WHERE a=?', u.id); run('DELETE FROM story_keys WHERE uid=?', u.id); run('DELETE FROM memories WHERE a=?', u.id); });
+    for (const b of old) drop(b); for (const s of socks.get(u.id) || []) s.close(); login(q, r, u.id); nudge(...friendIds(u.id)); mail(to, 'done', u.lang, u.username); return { ok: 1 }; },
   'POST /api/recover': (d, q, r) => { const n = uname(d.username); limit('rc' + ipOf(q), 10, HOUR); limit('rn' + n, 10, HOUR); const u = get('SELECT * FROM users WHERE username=?', n), ok = same(b64(d.rauth, 44, 44), u ? u.rauth : NOHASH); need(u && ok, 'wrong_code', 401); if (!d.auth) return { rwrapped: JSON.parse(u.rwrapped) }; if (u.suspended) throw new Err('suspended', 403); run('UPDATE users SET salt=?,auth=?,wrapped=? WHERE id=?', b64(d.salt, 24, 24), hash(b64(d.auth, 44, 44)), wrapOk(d.wrapped), u.id); run('DELETE FROM sessions WHERE uid=?', u.id); for (const w of socks.get(u.id) || []) w.close(); login(q, r, u.id); return { ok: 1 }; },
 };
 
@@ -92,7 +104,7 @@ const routes = {
     const seen = ps.filter(p => { const o = p.a === me ? 'b' : 'a', m = o === 'b' ? 'a' : 'b'; return p.a === p.b || (!p['b' + o] && !p['b' + m] && (p.fa || p.fb)); });
     const people = seen.map(p => p.a === me ? p.b : p.a).filter(x => x !== me).map(x => get('SELECT * FROM users WHERE id=?', x)).map(person);
     const blocked = ps.filter(p => p.a === me ? p.ba : p.bb).map(p => get('SELECT id,username,nick FROM users WHERE id=?', p.a === me ? p.b : p.a));
-    return { me: { ...person(u), lang: u.lang, prefs: u.prefs ? JSON.parse(u.prefs) : null }, people, blocked,
+    return { me: { ...person(u), lang: u.lang, email: u.email || '', prefs: u.prefs ? JSON.parse(u.prefs) : null }, people, blocked,
       pairs: seen.map(p => ({ m: p.a === p.b ? [p.a] : [p.a, p.b], f: { [p.a]: !!p.fa, [p.b]: !!p.fb }, e: p.eby ? { by: p.eby, k: p.ek, ts: p.ets, st: p.est } : null, c: p.c, n: p.n })),
       messages: all('SELECT id,a,b,k,ts,st,saved,iv,ct FROM messages WHERE a=? OR b=? ORDER BY ts DESC LIMIT 1500', me, me),
       stories: all('SELECT s.id,s.a,s.ts,s.k,y.iv,y.ct FROM story_keys y JOIN stories s ON s.id=y.story WHERE y.uid=? AND s.ts>?', me, T).filter(s => friends(me, s.a)).map(({ iv, ct, ...s }) => ({ ...s, keys: { [me]: { iv, ct } } })),
@@ -100,6 +112,8 @@ const routes = {
       memories: all('SELECT id,ts,iv,ct FROM memories WHERE a=? ORDER BY ts DESC LIMIT 1000', me), used: get('SELECT COALESCE(SUM(size),0) n FROM blobs WHERE a=?', me).n };
   },
   'PATCH /api/me': (d, me) => { if ('nick' in d) run('UPDATE users SET nick=? WHERE id=?', nickOf(d.nick), me); if ('pic' in d) { str(d.pic, 60000); need(d.pic === '' || /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(d.pic)); run('UPDATE users SET pic=? WHERE id=?', d.pic, me); } if ('mood' in d) run('UPDATE users SET mood=? WHERE id=?', str(d.mood, 40), me); if ('lang' in d) run('UPDATE users SET lang=? WHERE id=?', lang(d.lang), me); if ('prefs' in d) run('UPDATE users SET prefs=? WHERE id=?', JSON.stringify(box(d.prefs, 100000)), me); if ('nick' in d || 'pic' in d || 'mood' in d) nudge(...friendIds(me)); nudge(me); return { ok: 1 }; },
+  'POST /api/email': (d, me) => { need(mailOn, 'not_found', 404); limit('em' + me, 6, HOUR); const u = get('SELECT auth,lang FROM users WHERE id=?', me); need(same(b64(d.auth, 44, 44), u.auth), 'wrong_login', 403); if (d.email === '') { run('UPDATE users SET email=NULL WHERE id=?', me); run('DELETE FROM codes WHERE uid=?', me); return { ok: 1 }; } const e = str(d.email, 200).trim(); need(/^[^\s@<>"',;:]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(e), 'bad_email'); mail(e, 'verify', u.lang, newCode(me, 'verify', e)); return { ok: 1 }; },
+  'POST /api/email/confirm': (d, me) => { limit('ec' + me, 20, HOUR); const e = useCode(me, 'verify', d.code); need(e, 'wrong_mail_code', 401); run('UPDATE users SET email=? WHERE id=?', e, me); return { ok: 1 }; },
   'POST /api/password': (d, me, q, r, s) => { limit('pw' + me, 10, HOUR); const u = get('SELECT auth FROM users WHERE id=?', me); need(same(b64(d.old, 44, 44), u.auth), 'wrong_login', 403); run('UPDATE users SET salt=?,auth=?,wrapped=? WHERE id=?', b64(d.salt, 24, 24), hash(b64(d.auth, 44, 44)), wrapOk(d.wrapped), me); run('DELETE FROM sessions WHERE uid=? AND hash!=?', me, s.hash); return { ok: 1 }; },
   'POST /api/find': (d, me) => { limit('fi' + me, 60, HOUR); const u = get('SELECT * FROM users WHERE username=? AND suspended IS NULL', uname(d.username)); if (!u || u.id === me) return { user: null }; const p = pair(me, u.id); if (p && (p.ba || p.bb)) return { user: null }; return { user: { id: u.id, username: u.username, nick: u.nick } }; }, // exact usernames only: nobody can browse or be suggested
   'POST /api/friend': (d, me) => {
@@ -125,7 +139,7 @@ const routes = {
   'POST /api/push': (d, me) => { const e = str(d?.sub?.endpoint, 1000, 10), h = new URL(e); need(h.protocol === 'https:' && /(^|\.)(googleapis\.com|push\.apple\.com|mozilla\.com|windows\.com)$/.test(h.hostname)); if (d.off) run('DELETE FROM push WHERE endpoint=? AND uid=?', e, me); else run('INSERT OR REPLACE INTO push VALUES(?,?,?)', e, me, JSON.stringify({ endpoint: e, keys: { p256dh: str(d.sub.keys?.p256dh, 200), auth: str(d.sub.keys?.auth, 100) } })); return { ok: 1 }; },
   'POST /api/report': (d, me) => { limit('rp' + me, 20, DAY); const o = str(d.id, 24, 24); need(get('SELECT 1 x FROM users WHERE id=?', o), 'gone', 404); need(['minor', 'nudity', 'bullying', 'threat', 'hate', 'spam', 'illegal', 'other'].includes(d.reason)); const e = d.evidence ? str(d.evidence, 12e6) : null; if (e) need(/^data:(image\/jpeg|video\/(mp4|webm|quicktime));base64,[A-Za-z0-9+/=]+$/.test(e)); const r = id(); run('INSERT INTO reports(id,reporter,about,reason,note,evidence,ts) VALUES(?,?,?,?,?,?,?)', r, me, o, d.reason, str(d.note || '', 1000), e, now()); console.log(`report ${r} (${d.reason})`); return { ref: r }; },
   'GET /api/reports': (d, me) => ({ reports: all('SELECT id,reason,ts,status,decision,decided FROM reports WHERE reporter=? ORDER BY ts DESC LIMIT 50', me) }),
-  'GET /api/export': (d, me, q, r) => { const u = get('SELECT id,username,nick,pic,mood,lang,created FROM users WHERE id=?', me); r.setHeader('Content-Disposition', 'attachment; filename="flimmer-data.json"'); return { exported: new Date().toISOString(), account: { ...u, created: new Date(u.created).toISOString() }, friends: friendIds(me).map(x => get('SELECT username,nick FROM users WHERE id=?', x)), messages: all('SELECT id,a,b,k,ts,st,saved FROM messages WHERE a=? OR b=?', me, me), stories: all('SELECT id,ts,k FROM stories WHERE a=?', me), memories: all('SELECT id,ts FROM memories WHERE a=?', me), sessions: all('SELECT created,seen,ua FROM sessions WHERE uid=?', me), reports: all('SELECT id,reason,note,ts,status,decision FROM reports WHERE reporter=?', me), note: 'Messages, stories and memories are end-to-end encrypted. Only your devices can read them, so this file lists them without their content.' }; },
+  'GET /api/export': (d, me, q, r) => { const u = get('SELECT id,username,nick,pic,mood,lang,email,created FROM users WHERE id=?', me); r.setHeader('Content-Disposition', 'attachment; filename="flimmer-data.json"'); return { exported: new Date().toISOString(), account: { ...u, created: new Date(u.created).toISOString() }, friends: friendIds(me).map(x => get('SELECT username,nick FROM users WHERE id=?', x)), messages: all('SELECT id,a,b,k,ts,st,saved FROM messages WHERE a=? OR b=?', me, me), stories: all('SELECT id,ts,k FROM stories WHERE a=?', me), memories: all('SELECT id,ts FROM memories WHERE a=?', me), sessions: all('SELECT created,seen,ua FROM sessions WHERE uid=?', me), reports: all('SELECT id,reason,note,ts,status,decision FROM reports WHERE reporter=?', me), note: 'Messages, stories and memories are end-to-end encrypted. Only your devices can read them, so this file lists them without their content.' }; },
   'DELETE /api/me': (d, me, q, r) => { limit('dl' + me, 10, HOUR); need(same(b64(d.auth, 44, 44), get('SELECT auth FROM users WHERE id=?', me).auth), 'wrong_login', 403); delUser(me); r.setHeader('Set-Cookie', cookie('', 0)); return { ok: 1 }; },
 };
 const canRead = (b, me) => !!(get('SELECT 1 x FROM messages WHERE blob=? AND (b=? OR (a=? AND k=?))', b, me, me, 'voice') || get('SELECT 1 x FROM memories WHERE blob=? AND a=?', b, me) || (() => { const s = get('SELECT s.a,s.ts FROM stories s JOIN story_keys y ON y.story=s.id WHERE s.blob=? AND y.uid=?', b, me); return s && now() - s.ts < DAY && friends(me, s.a); })());
@@ -165,7 +179,7 @@ setInterval(() => { for (const w of wss.clients) { if (!w.alive) { w.terminate()
 
 /* ---------- expiry: runs every 10 minutes ---------- */
 export const sweep = () => { const t = now(); for (const s of all('SELECT * FROM stories WHERE ts<?', t - DAY)) dropStory(s); for (const m of all("SELECT id,blob FROM messages WHERE (st=0 AND ts<?) OR (st=1 AND saved=0 AND ots<?)", t - 30 * DAY, t - DAY)) dropMsg(m);
-  for (const b of all('SELECT id FROM blobs WHERE ts<?', t - HOUR)) drop(b.id); run('DELETE FROM sessions WHERE seen<?', t - 90 * DAY); run("UPDATE reports SET evidence=NULL WHERE status!='open' AND decided<?", t - 90 * DAY); run("DELETE FROM reports WHERE status!='open' AND decided<?", t - 365 * DAY); run('DELETE FROM pairs WHERE fa=0 AND fb=0 AND ba=0 AND bb=0');
+  for (const b of all('SELECT id FROM blobs WHERE ts<?', t - HOUR)) drop(b.id); run('DELETE FROM sessions WHERE seen<?', t - 90 * DAY); run('DELETE FROM codes WHERE exp<?', t); run("UPDATE reports SET evidence=NULL WHERE status!='open' AND decided<?", t - 90 * DAY); run("DELETE FROM reports WHERE status!='open' AND decided<?", t - 365 * DAY); run('DELETE FROM pairs WHERE fa=0 AND fb=0 AND ba=0 AND bb=0');
   for (const f of readdirSync(BLOBS)) if (!get('SELECT 1 x FROM blobs WHERE id=?', f) && t - statSync(file(f)).mtimeMs > HOUR) rmSync(file(f), { force: true }); };
 sweep(); setInterval(sweep, 6e5).unref();
 server.requestTimeout = 12e4; server.listen(PORT, () => console.log(`Flimmer on http://localhost:${PORT}${CONTACT ? '' : ' (push off: set CONTACT_EMAIL)'}`));

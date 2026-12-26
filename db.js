@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS push(endpoint TEXT PRIMARY KEY, uid TEXT NOT NULL REF
 CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, reporter TEXT, about TEXT, reason TEXT NOT NULL, note TEXT NOT NULL, evidence TEXT, ts INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'open', decision TEXT, decided INTEGER);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `);
+for (const c of ['email TEXT', 'keyed INTEGER']) try { db.exec('ALTER TABLE users ADD COLUMN ' + c); } catch (e) { if (!/duplicate column/.test(e.message)) throw e; }
+db.exec('CREATE TABLE IF NOT EXISTS codes(uid TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, kind TEXT NOT NULL, hash TEXT NOT NULL, email TEXT NOT NULL, exp INTEGER NOT NULL, tries INTEGER DEFAULT 0, PRIMARY KEY(uid,kind))');
 const cache = new Map();
 const st = s => cache.get(s) || (cache.set(s, db.prepare(s)), cache.get(s));
 export const get = (s, ...p) => st(s).get(...p);
