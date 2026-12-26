@@ -55,7 +55,7 @@ let prev='';N.change=()=>{const k=JSON.stringify(N.prefs);if(k!==prev){prev=k;ap
 
 /* ---------- first run ---------- */
 let gs='';
-function gate(){if(gs===N.state)return;gs=N.state;$('gate').hidden=N.state==='live';if(N.state==='live'){apply();if(!N.server)moveOld();go(pr('start')??0,false);navigator.clearAppBadge?.();invited()}
+function gate(){if(gs===N.state)return;gs=N.state;$('gate').hidden=N.state==='live';if(N.state==='live'){apply();if(!N.server)moveOld();go(pr('start')??0,false);navigator.clearAppBadge?.();invited();wake()}
  const b=$('gbody');if(N.state==='out')b.innerHTML='<p>'+_("Sign in to Claude and open Flimmer there to use it.")+'</p>';if(N.state==='err')b.innerHTML='<p>'+_("Flimmer can't be reached right now. Close it and open it again.")+'</p>';
  if(N.state==='new'&&window.Auth)Auth.show(b);else if(N.state==='new'){b.innerHTML='<form id="jf" style="display:grid;gap:12px"><p>'+_("What should friends call you?")+'</p><input id="nick" maxlength="24" placeholder="'+_("Your name")+'" aria-label="'+_("Your name")+'" autocomplete="given-name" required><button class="go" id="jb">'+_("Continue")+'</button></form>';$('nick').value=(N.oldMe?.nick||N.realName||'').slice(0,24);
  $('jf').onsubmit=async e=>{e.preventDefault();const n=$('nick').value.trim();if(!n)return;$('jb').disabled=true;try{await N.join(n)}catch(x){$('jb').disabled=false;toast(why(x))}}}}
@@ -80,9 +80,16 @@ async function filmOn(){if(!N.server||!stream||!VT||film||busy)return;held=true;
 const filmOff=()=>{holdT=0;if(film?.r?.state==='recording')film.r.stop();else film=null};
 $('shut').onpointerdown=()=>{held=false;clearTimeout(holdT);holdT=setTimeout(filmOn,350)};for(const x of['pointerup','pointercancel','pointerleave'])$('shut').addEventListener(x,()=>{clearTimeout(holdT);filmOff()});$('shut').oncontextmenu=e=>e.preventDefault();
 async function clip(b){if(b.size>N.cfg.maxMedia){toast(_f('That video is too long. Pick one under {0} MB.',Math.floor(N.cfg.maxMedia/1048576)));return}const v=$('cvid');if(pend?.u)URL.revokeObjectURL(pend.u);pend={k:'video',blob:b,u:URL.createObjectURL(b)};v.src=pend.u;$('clip').hidden=false;$('csb').textContent=to?_f('Send to {0}',N.name(to)):_('Send to');v.play().catch(()=>{v.muted=true;v.play().catch(()=>{})})}
-const view1=()=>{$('ask').hidden=!!stream;$('vf').hidden=!stream;$('fl').hidden=$('tm').hidden=noCam;if(noCam){$('askt').textContent=_('Take a photo');$('askp').textContent=_("The shutter opens your phone's camera. Add looks afterwards.");$('askb').hidden=true}};
+const view1=(busy=false)=>{$('ask').hidden=!!stream||busy;$('vf').hidden=!stream;$('fl').hidden=$('tm').hidden=noCam;if(noCam){$('askt').textContent=_('Take a photo');$('askp').textContent=_("The shutter opens your phone's camera. Add looks afterwards.");$('askb').hidden=true}};
 const stop=()=>{stream?.getTracks().forEach(t=>t.stop());stream=null};
-async function cam(){if(noCam){$('shot').click();return}try{stop();stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:front?'user':'environment',width:{ideal:1280},height:{ideal:720}}});vid.srcObject=stream;await vid.play()}catch(e){stop();noCam=true}view1()}
+/* once the camera was allowed, it starts by itself on the way to the camera page and stays on until the app is left */
+const mem=(k,v)=>{try{if(v===undefined)return localStorage[k];localStorage[k]=v}catch(e){}};if(mem('flimmerFront')==='0')front=false;
+let starting=null;
+const cam=auto=>starting||=(async()=>{if(noCam){if(auto!==true)$('shot').click();return}
+ try{stop();view1(true);const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:front?'user':'environment',width:{ideal:1280},height:{ideal:720}}});if(document.hidden){s.getTracks().forEach(t=>t.stop());return}
+  stream=s;s.getVideoTracks()[0].onended=()=>{if(stream===s){stop();view1();wake()}};vid.srcObject=s;await vid.play();mem('flimmerCam','1')}
+ catch(e){stop();const no=e?.name==='NotAllowedError'||e?.name==='SecurityError';if(auto===true){if(no)mem('flimmerCam','0')}else if(no||e?.name==='NotFoundError'||!navigator.mediaDevices)noCam=true;else toast(_('The camera is busy. Close other apps that use it and try again.'))}})().finally(()=>{starting=null;view1()});
+const wake=()=>{if(N.state==='live'&&!stream&&!noCam&&!document.hidden&&mem('flimmerCam')==='1'&&$('pages').scrollLeft>$('pages').clientWidth*.1&&$('pages').scrollLeft<$('pages').clientWidth*1.9)cam(true)};
 async function shoot(){if(busy||film||held){held=false;return}if(noCam){$('shot').click();return}if(!stream){cam();return}
  busy=true;if(timer)for(let i=3;i;i--){$('count').textContent=i;await new Promise(r=>setTimeout(r,1000))}$('count').textContent='';if(flash){$('flash').style.opacity=1;await new Promise(r=>setTimeout(r,200))}
  const c=mk();if(vid.videoWidth)cover(c.getContext('2d'),vid,vid.videoWidth,vid.videoHeight,front);$('flash').style.opacity=0;busy=false;edit(c)}
@@ -175,7 +182,7 @@ const lab=()=>{const s=['w','c','s','f','g','v'],nm={w:_('Warmth'),c:_('Contrast
 const A={
  tab:d=>go(+d.i),cam,shoot,pick:()=>$('file').click(),
  flash:()=>{flash=!flash;$('fl').classList.toggle('on',flash);$('fl').setAttribute('aria-pressed',flash)},timer:()=>{timer=!timer;$('tm').classList.toggle('on',timer);$('tm').setAttribute('aria-pressed',timer)},
- flip:()=>{front=!front;$('shot').setAttribute('capture',front?'user':'environment');if(stream)cam();else toast(front?_('Selfie camera'):_('Back camera'))},
+ flip:()=>{front=!front;mem('flimmerFront',front?'1':'0');$('shot').setAttribute('capture',front?'user':'environment');if(stream)cam();else toast(front?_('Selfie camera'):_('Back camera'))},
  lens:d=>{lens=+d.i;faces=[];strips();if(E){seek();draw()}},
  edx:()=>{if(!E.items.length||twice('edx',_('Tap again to discard')))done()},text:()=>{pen=false;type()},pen:()=>{typed();pen=!pen;tools()},stk:()=>{typed();pen=false;tools();$('stk').hidden=!$('stk').hidden},
  dur:()=>{E.dur=DUR[(DUR.indexOf(E.dur)+1)%4];tools();toast(E.dur?_f('They can view it for {0} seconds',E.dur):_('They can view it until they close it'))},undo:()=>{typed();E.items.pop();draw()},ink:d=>{ink=d.c;$('txt').style.color=ink;tools();if(!$('tx').hidden)$('txt').focus()},
@@ -213,8 +220,8 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(b&
 document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(V)closeV();else if(!$('sheet').hidden)A.shx();else if(pend)shut();else if(E)A.edx();else if(cur)leave()});
 $('find').oninput=()=>N.state==='live'&&lists();
 const mark=()=>{$('app').dataset.p=page;[...$('nav').children].forEach((b,i)=>{b.classList.toggle('on',i===page);i===page?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current')})};
-$('pages').addEventListener('scroll',()=>{const p=Math.round($('pages').scrollLeft/$('pages').clientWidth);if(p!==page){page=p;mark()}},{passive:true});
+$('pages').addEventListener('scroll',()=>{const p=Math.round($('pages').scrollLeft/$('pages').clientWidth);if(p!==page){page=p;mark()}wake()},{passive:true});
 let pw=0;const ro=new ResizeObserver(()=>{const w=$('pages').clientWidth;if(w!==pw){pw=w;go(page,false)}});ro.observe($('pages'));
-document.addEventListener('visibilitychange',()=>{if(document.hidden&&stream){stop();view1()}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){if(stream){stop();view1()}}else wake()});
 _dom(document.body);if(!N.server)document.querySelectorAll('input[accept="image/*,video/*"]').forEach(i=>i.accept='image/*');strips();mark();view1();requestAnimationFrame(loop);setInterval(()=>N.state==='live'&&lists(),MIN);N.start();
 }

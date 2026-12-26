@@ -2,7 +2,8 @@
 'use strict';
 const LANGS={en:'English',de:'Deutsch',it:'Italiano',fr:'Français',es:'Español',pl:'Polski'},LANG=(()=>{let s;try{s=localStorage.flimmerLang}catch(e){}return LANGS[s]?s:(navigator.languages||[]).map(l=>l.slice(0,2)).find(l=>LANGS[l])||'en'})();
 document.documentElement.lang=LANG;
-const _T={"Email for password reset":["E-Mail zum Zurücksetzen des Passworts","Email per reimpostare la password","E-mail pour réinitialiser le mot de passe","Correo para restablecer la contraseña","E-mail do resetowania hasła"],
+const _T={"The camera is busy. Close other apps that use it and try again.":["Die Kamera ist belegt. Schließ andere Apps, die sie nutzen, und versuch es noch mal.","La fotocamera è occupata. Chiudi le altre app che la usano e riprova.","La caméra est occupée. Ferme les autres apps qui l'utilisent et réessaie.","La cámara está ocupada. Cierra otras apps que la usen e inténtalo de nuevo.","Aparat jest zajęty. Zamknij inne aplikacje, które go używają, i spróbuj ponownie."],
+"Email for password reset":["E-Mail zum Zurücksetzen des Passworts","Email per reimpostare la password","E-mail pour réinitialiser le mot de passe","Correo para restablecer la contraseña","E-mail do resetowania hasła"],
 "Not set":["Nicht angegeben","Non impostata","Non définie","Sin configurar","Nie ustawiono"],
 "Email":["E-Mail","Email","E-mail","Correo","E-mail"],
 "We only use it to reset your password. Friends cannot see it.":["Wir nutzen sie nur zum Zurücksetzen des Passworts. Freunde sehen sie nicht.","La usiamo solo per reimpostare la password. Gli amici non la vedono.","Elle sert uniquement à réinitialiser ton mot de passe. Tes amis ne la voient pas.","Solo la usamos para restablecer tu contraseña. Tus amigos no la ven.","Używamy go tylko do resetowania hasła. Znajomi go nie widzą."],
